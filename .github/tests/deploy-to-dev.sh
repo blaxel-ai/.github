@@ -95,7 +95,7 @@ grep -q '^⏸️ Push `0123456789ab` was not synced' "$D/comment.md" && echo "PA
 check "$(EVENT=synchronize PERM=read HEAD_SHA=0123456789abcdef gate o/r bob User)" false "read-only push refused"
 check "$(EVENT=synchronize gate o/r alice User)" true "write push passes"
 # path matcher
-pt() { printf '%s\n' $1 > "$D/paths"; printf '%s\n' $2 > "$D/ch"; (export RESULT=merged RUNNER_TEMP="$D"; yq() { cat "$D/paths"; }; source "$D/touches.sh"; cp "$D/ch" "$D/changed.txt"; touches x && echo yes || echo no); }
+pt() { printf '%s\n' $1 > "$D/paths"; printf '%s\n' $2 > "$D/ch"; (export RESULT=merged PREV_FAILED=false RUNNER_TEMP="$D"; yq() { cat "$D/paths"; }; source "$D/touches.sh"; cp "$D/ch" "$D/changed.txt"; touches x && echo yes || echo no); }
 check "$(pt '**.go Dockerfile' 'cmd/a/b.go')" yes "** glob matches nested go"
 check "$(pt '**.go Dockerfile' 'README.md')" no "unrelated file skipped"
 check "$(pt 'Dockerfile' 'sub/Dockerfile')" no "root-only pattern"
@@ -103,6 +103,14 @@ check "$(pt 'envoy/** config/**' 'envoy/x/y.yaml')" yes "dir/** matches deep"
 check "$(pt 'src/** !src/docs/**' 'src/docs/a.md')" no "negation excludes"
 check "$(pt 'src/** !src/docs/**' 'src/docs/a.md src/main.rs')" yes "negation keeps others"
 check "$(pt '' 'anything')" yes "no paths means always"
+check "$(pt 'src/v[0-9].go' 'src/v2.go')" yes "character class matches"
+check "$(pt 'src/v[0-9].go' 'src/vx.go')" no "character class excludes"
+check "$(pt 'src/v[!0-9].go' 'src/vx.go')" yes "negated character class"
+check "$(pt '*.jsx?' 'a.js')" yes "? makes the preceding character optional"
+check "$(pt '*.jsx?' 'a.jsx')" yes "? still matches the character"
+check "$(pt '*.jsx?' 'a.jsxx')" no "? matches at most one"
+check "$(pt 'v1+.txt' 'v111.txt')" yes "+ repeats the preceding character"
+check "$(pt 'v1+.txt' 'v.txt')" no "+ needs at least one"
 
 # Build step, with gh stubbed.
 yq -r '.jobs.deploy-to-dev.steps[] | select(.id == "run") | .run' "$WF" > "$D/run.sh"
@@ -128,7 +136,7 @@ case "\$*" in
 esac
 G
 chmod +x "$D/bin/"*
-run() { rm -f "$D/out" "$D/calls" "$D/comment.md"; (PATH="$D/bin:$PATH" GITHUB_REPOSITORY=o/r GITHUB_OUTPUT="$D/out" RUNNER_TEMP="$D" RESULT=${RESULT:-merged} BEFORE=$B SHA=$S BRANCH=feat HEAD_SHA=$S RUN_URL=u DEV_WORKFLOWS="$1" bash -e "$D/run.sh" >/dev/null 2>"$D/err"); grep '^ok=' "$D/out" | cut -d= -f2; }
+run() { rm -f "$D/out" "$D/calls" "$D/comment.md"; (PATH="$D/bin:$PATH" GITHUB_REPOSITORY=o/r GITHUB_OUTPUT="$D/out" RUNNER_TEMP="$D" RESULT=${RESULT:-merged} PREV_FAILED=${PREV_FAILED:-false} BEFORE=$B SHA=$S BRANCH=feat HEAD_SHA=$S RUN_URL=u DEV_WORKFLOWS="$1" bash -e "$D/run.sh" >/dev/null 2>"$D/err"); grep '^ok=' "$D/out" | cut -d= -f2; }
 check "$(run 'a.yml > b.yml')" true "dispatch + follow downstream succeeds"
 grep -q '`b.yml` | \[201\]' "$D/comment.md" && echo "PASS downstream row" || { echo "FAIL downstream row"; cat "$D/comment.md"; fail=1; }
 echo 'raise SystemExit("planted re.py ran")' > re.py
@@ -140,6 +148,8 @@ check "$(DOWN='' run 'a.yml > b.yml')" false "missing downstream fails closed"
 printf 'on:\n  push:\n    paths: ["docs/**"]\n' > .github/workflows/a.yml
 check "$(run 'a.yml')" true "untouched paths: skipped, not a failure"
 grep -q 'skipped' "$D/comment.md" && ! grep -q 'workflow run' "$D/calls" && echo "PASS skipped workflow not dispatched" || { echo "FAIL skip"; fail=1; }
+check "$(PREV_FAILED=true run 'a.yml')" true "push after a failed build runs untouched workflows"
+grep -q 'workflow run a.yml' "$D/calls" && echo "PASS failed build retried on the next push" || { echo "FAIL failed build not retried"; fail=1; }
 check "$(RESULT=present run 'a.yml')" true "relabel retry dispatches even untouched"
 grep -q 'workflow run a.yml' "$D/calls" && echo "PASS retry dispatched" || { echo "FAIL retry"; fail=1; }
 check "$(run '

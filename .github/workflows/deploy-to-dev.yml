@@ -19,13 +19,13 @@
 #         dev-workflows: release.yml
 #
 # What a run does:
-#   1. Merges the pull request's head commit into develop (--no-ff, so HEAD^ is
-#      the previous develop: builds that rebuild what HEAD^..HEAD touched keep
-#      working) and pushes develop. Another run pushing first is retried on top.
+#   1. Merges the pull request's head commit into develop (--no-ff) and pushes
+#      develop. Another run pushing first is retried on top.
 #   2. A push made with the workflow token starts no other workflow, so this
 #      dispatches on develop the workflows a push would have run (dev-workflows;
 #      one whose on.push.paths the merge does not touch is skipped), follows the
-#      workflow_run they start, and waits for all of them.
+#      workflow_run they start, and waits for all of them. After a failed
+#      build (`develop-ci-failed`) every listed workflow runs, skipped or not.
 #   3. Comments the result and sets the label: `on-develop` on success,
 #      `develop-ci-failed` on a failed build or a conflict.
 #   On a push to a pull request that carries `deploy-to-dev`, `on-develop` or
@@ -42,6 +42,13 @@
 #   - a push may not change deploy code (deploy-code-paths: .github/, scripts,
 #     Makefiles by default) on a label granted earlier: that needs a fresh label;
 #   - the token may not push .github/workflows/ at all: such a merge is refused.
+#
+# Contract for the dev-workflows. The dispatched run builds develop's tip at
+# dispatch time, which may already hold a newer merge from another pull
+# request, and a run whose head contains this merge counts for it. So a dev
+# workflow must build everything, or what changed since its last successful
+# run (executionplane's host-release.yml does that). A workflow that builds
+# only what HEAD^..HEAD touched could miss this pull request's change.
 name: Deploy to dev
 
 on:
@@ -261,6 +268,7 @@ jobs:
         if: steps.merge.outputs.result == 'merged' || steps.merge.outputs.result == 'present'
         env:
           RESULT: ${{ steps.merge.outputs.result }}
+          PREV_FAILED: ${{ contains(github.event.pull_request.labels.*.name, 'develop-ci-failed') }}
           BEFORE: ${{ steps.merge.outputs.before }}
           SHA: ${{ steps.merge.outputs.sha }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs
@@ -274,8 +282,10 @@ jobs:
 
           # touches <workflow>: whether the merge touches the workflow's
           # on.push.paths (GitHub's glob rules; a later "!pattern" excludes).
+          # A relabel (present) or a push after a failed build runs everything:
+          # what failed earlier is already on develop and was never built.
           touches() {
-            [ "$RESULT" = present ] && return 0
+            [ "$RESULT" = present ] || [ "$PREV_FAILED" = true ] && return 0
             yq -r '.on.push.paths // [] | .[]' ".github/workflows/$1" > "$RUNNER_TEMP/paths.txt"
             [ -s "$RUNNER_TEMP/paths.txt" ] || return 0
             # -I: the working tree is the merged pull request; without it, a
@@ -283,13 +293,20 @@ jobs:
             # so a re.py at its root would run here with the write token.
             python3 -I - "$RUNNER_TEMP/paths.txt" "$RUNNER_TEMP/changed.txt" <<'PY'
           import re, sys
+          # GitHub's filter grammar: * ** ? (zero or one of the preceding
+          # character) + (one or more of it) and [...] character classes.
           def rx(p):
               out, i = '', 0
               while i < len(p):
                   if p.startswith('**/', i): out, i = out + '(?:.*/)?', i + 3
                   elif p.startswith('**', i): out, i = out + '.*', i + 2
                   elif p[i] == '*': out, i = out + '[^/]*', i + 1
-                  elif p[i] == '?': out, i = out + '[^/]', i + 1
+                  elif p[i] in '?+' and out: out, i = out + p[i], i + 1
+                  elif p[i] == '[' and ']' in p[i + 2:]:
+                      j = p.index(']', i + 2)
+                      body = p[i + 1:j].replace('\\', '\\\\')
+                      if body.startswith('!'): body = '^' + body[1:]
+                      out, i = out + '[' + body + ']', j + 1
                   else: out, i = out + re.escape(p[i]), i + 1
               return re.compile(out)
           pats = [l.strip() for l in open(sys.argv[1]) if l.strip()]
