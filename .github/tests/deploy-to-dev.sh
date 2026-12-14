@@ -68,12 +68,12 @@ setup; merge > /dev/null; (cd "$D/o"; git checkout -q feat; git commit -q --amen
 check "$(sync)" recorded "rebase with no content change is recorded, not built"
 check "$(git -C "$D/o" rev-parse develop^1)" "$before" "recorded merge is pushed on top of develop"
 check "$(git -C "$D/o" rev-parse 'develop^{tree}')" "$(git -C "$D/o" rev-parse "$before^{tree}")" "recorded merge changes no file"
-for f in .github/workflows/x.yml .github/actions/a/action.yml scripts/deploy.sh sub/Makefile build/rules.mk; do
+for f in .github/workflows/x.yml .github/actions/a/action.yml scripts/deploy.sh sub/Makefile build/rules.mk scripts/dé.sh '.github/actions/q"x/action.yml'; do
   setup; merge > /dev/null; commit_on feat "$f" deploy-change; commit_on feat later.txt normal-after; before=$(dev)
   check "$(sync)" deploy_code "push touching $f (in an earlier commit) is not synced"
   check "$(dev)" "$before" "develop untouched after $f"
 done
-grep -q '^- `build/rules.mk`$' "$D/comment.md" && echo "PASS deploy-code comment lists the file" || { echo "FAIL deploy-code comment"; cat "$D/comment.md"; fail=1; }
+grep -qF -- '- `.github/actions/q"x/action.yml`' "$D/comment.md" && echo "PASS deploy-code comment lists the raw file name" || { echo "FAIL deploy-code comment"; cat "$D/comment.md"; fail=1; }
 grep -q 'was not synced' "$D/comment.md" && echo "PASS deploy-code comment says not synced" || { echo "FAIL deploy-code wording"; fail=1; }
 setup; merge > /dev/null; commit_on feat scripts/deploy.sh; check "$(merge)" merged "a fresh label deploys a deploy-code change"
 setup; merge > /dev/null; commit_on feat src/Makefile.go; check "$(sync)" merged "a Makefile.go is not deploy code"

@@ -171,6 +171,8 @@ jobs:
           bullets() { while IFS= read -r f; do printf -- "- \`%s\`\n" "$f"; done; }
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
+          # File lists in comments show raw names, not octal escapes.
+          git config core.quotePath false
           git fetch -q origin "$HEAD_SHA" "$BASE"
           for attempt in 1 2 3 4 5; do
             git fetch -q origin develop
@@ -201,7 +203,9 @@ jobs:
             # earlier. Diffing develop before and after the merge covers every
             # commit since the last merged head, not only the newest one.
             if [ "$EVENT" = synchronize ] && [ -n "$DEPLOY_CODE" ]; then
-              deploy_files=$(git diff --no-renames --name-only "$before" HEAD | grep -E -- "$DEPLOY_CODE" || true)
+              # -z: raw paths. Without it git quotes unusual names ("scripts/\303\251.sh"),
+              # and the leading quote would slip past an anchored pattern.
+              deploy_files=$(git diff -z --no-renames --name-only "$before" HEAD | tr '\0' '\n' | grep -E -- "$DEPLOY_CODE" || true)
               if [ -n "$deploy_files" ]; then
                 {
                   echo "⏸️ Push \`${HEAD_SHA:0:12}\` was not synced to \`develop\`: it changes deploy code, which the dev build runs with secrets:"
@@ -278,7 +282,8 @@ jobs:
           set +e
           deadline=$(( $(date +%s) + 180 * 60 ))
           # --no-renames: a file moved out of a watched path counts as changed there.
-          git diff --no-renames --name-only "$BEFORE" "$SHA" > "$RUNNER_TEMP/changed.txt"
+          # -z: raw paths, not git's quoted form, for the path filters.
+          git diff -z --no-renames --name-only "$BEFORE" "$SHA" | tr '\0' '\n' > "$RUNNER_TEMP/changed.txt"
 
           # touches <workflow>: whether the merge touches the workflow's
           # on.push.paths (GitHub's glob rules; a later "!pattern" excludes).
