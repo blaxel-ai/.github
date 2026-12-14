@@ -139,6 +139,7 @@ chmod +x "$D/bin/"*
 run() { rm -f "$D/out" "$D/calls" "$D/comment.md"; (PATH="$D/bin:$PATH" GITHUB_REPOSITORY=o/r GITHUB_OUTPUT="$D/out" RUNNER_TEMP="$D" RESULT=${RESULT:-merged} PREV_FAILED=${PREV_FAILED:-false} BEFORE=$B SHA=$S BRANCH=feat HEAD_SHA=$S RUN_URL=u DEV_WORKFLOWS="$1" bash -e "$D/run.sh" >/dev/null 2>"$D/err"); grep '^ok=' "$D/out" | cut -d= -f2; }
 check "$(run 'a.yml > b.yml')" true "dispatch + follow downstream succeeds"
 grep -q '`b.yml` | \[201\]' "$D/comment.md" && echo "PASS downstream row" || { echo "FAIL downstream row"; cat "$D/comment.md"; fail=1; }
+grep -q 'workflows/b.yml/runs?per_page' "$D/calls" && echo "PASS downstream also finds dispatched runs (no event filter)" || { echo "FAIL downstream filters on event"; fail=1; }
 echo 'raise SystemExit("planted re.py ran")' > re.py
 run 'a.yml > b.yml' > /dev/null
 grep -q 'workflow run a.yml' "$D/calls" && echo "PASS a re.py in the merged tree is not imported" || { echo "FAIL planted re.py ran"; fail=1; }

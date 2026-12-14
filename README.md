@@ -41,7 +41,8 @@ jobs:
     with:
       # What a push to develop runs, one workflow per line:
       #   "a.yml -f key=value"  dispatch inputs
-      #   "a.yml > b.yml"       a.yml starts b.yml (workflow_run); b.yml's
+      #   "a.yml > b.yml"       a.yml starts b.yml (workflow_run or a
+      #                         dispatch, e.g. a deploy); b.yml's
       #                         run-name must contain "[run <a.yml run id>]"
       dev-workflows: release.yml
       # Optional: paths a push may not bring to develop without a fresh label

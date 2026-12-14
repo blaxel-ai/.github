@@ -24,7 +24,8 @@
 #   2. A push made with the workflow token starts no other workflow, so this
 #      dispatches on develop the workflows a push would have run (dev-workflows;
 #      one whose on.push.paths the merge does not touch is skipped), follows the
-#      workflow_run they start, and waits for all of them. After a failed
+#      runs they start (workflow_run, or a dispatch such as a deploy), and
+#      waits for all of them. After a failed
 #      build (`develop-ci-failed`) every listed workflow runs, skipped or not.
 #   3. Comments the result and sets the label: `on-develop` on success,
 #      `develop-ci-failed` on a failed build or a conflict.
@@ -58,7 +59,8 @@ on:
         description: >-
           What a push to develop runs, one workflow per line, dispatched on
           develop. "a.yml -f key=value": dispatch inputs (gh workflow run flags).
-          "a.yml > b.yml": a.yml starts b.yml through workflow_run; b.yml is
+          "a.yml > b.yml": a.yml starts b.yml (workflow_run, or a.yml dispatches
+          it, e.g. a deploy); b.yml is
           awaited too, found by its run-name, which must contain
           "[run <a.yml run id>]".
         type: string
@@ -350,13 +352,13 @@ jobs:
               --jq ".[] | select(.databaseId > $2) | \"\(.databaseId) \(.headSha)\"" | sort -n |
               while read -r id sha; do contains "$sha" && { echo "$id"; break; }; done
           }
-          # downstream <workflow> <upstream id>: the workflow_run run that the
-          # upstream run's completion started. Such runs carry the default
-          # branch's head, not develop's, so they are found by their run-name,
-          # which names the upstream run: "[run <id>]".
+          # downstream <workflow> <upstream id>: the run the upstream run started,
+          # through workflow_run or a dispatch. A workflow_run run carries the
+          # default branch's head, not develop's, so runs are found by their
+          # run-name, which names the upstream run: "[run <id>]".
           downstream() {
             for _ in $(seq 1 30); do
-              id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$1/runs?event=workflow_run&per_page=50" \
+              id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$1/runs?per_page=50" \
                 --jq "[.workflow_runs[] | select(.display_title | contains(\"[run $2]\"))] | .[0].id // empty")
               [ -n "$id" ] && { echo "$id"; return; }
               sleep 10
