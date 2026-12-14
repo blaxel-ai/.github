@@ -57,11 +57,18 @@ jobs:
           if [ ! -f .github/workflows/actions.lock ]; then
             # Fail closed: without a lockfile, a `uses:` line runs whatever its
             # tag points to, and deleting the lockfile must not pass the check.
-            if gh api "repos/$GITHUB_REPOSITORY/contents/.github/workflows/actions.lock?ref=$BASE_SHA" --silent 2> /dev/null; then
+            # Did the target branch have a lockfile? Only a 404 means no: any
+            # other API error fails the check instead of guessing.
+            if base_err=$(gh api "repos/$GITHUB_REPOSITORY/contents/.github/workflows/actions.lock?ref=$BASE_SHA" --silent 2>&1); then
               echo "::error::This change deletes .github/workflows/actions.lock. Restore it, or run gh actions-lock and commit it."
               exit 1
+            elif ! grep -q 'HTTP 404' <<< "$base_err"; then
+              echo "::error::Could not check whether the target branch has a lockfile: $base_err"
+              exit 1
             fi
-            if grep -rqE --include='*.yml' --include='*.yaml' '(^|[[:space:]-])uses:' .github; then
+            # A `uses:` key at the start of a line (optionally a list item), so
+            # commented-out steps and `uses:` inside run scripts don't count.
+            if grep -rqE --include='*.yml' --include='*.yaml' '^[[:space:]]*(-[[:space:]]+)?uses:' .github; then
               echo "::error::Workflows under .github use actions but there is no .github/workflows/actions.lock. Run gh actions-lock and commit it."
               exit 1
             fi
