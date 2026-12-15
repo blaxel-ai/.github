@@ -122,8 +122,6 @@ jobs:
       # The labeled or pushed commit, not the branch tip at run time.
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       BASE: ${{ github.event.pull_request.base.ref }}
-      # Push only: the pull request's head before this push.
-      PREV_HEAD: ${{ github.event.before }}
       # The last dev build of this pull request failed: build everything again.
       PREV_FAILED: ${{ contains(github.event.pull_request.labels.*.name, 'develop-ci-failed') }}
       DEV_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
@@ -168,8 +166,11 @@ jobs:
           # can add those labels too, so the newest one still on it must come
           # from this workflow (github-actions[bot]) or a person with write access.
           if [ "$EVENT" = synchronize ]; then
-            labeler=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/events" --paginate \
-              --jq '.[] | select(.event == "labeled") | "\(.label.name) \(.actor.login)"' 2>/dev/null |
+            # All pages or nothing: a partial history could end on an older approval.
+            events=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/events" --paginate \
+              --jq '.[] | select(.event == "labeled") | "\(.label.name) \(.actor.login)"') ||
+              refuse "the label history could not be read"
+            labeler=$(echo "$events" |
               while read -r name login; do
                 [[ "$name" =~ ^(deploy-to-dev|on-develop|develop-ci-failed)$ && ",$DEV_LABELS," == *",$name,"* ]] && echo "$login"
               done | tail -n 1)
@@ -207,21 +208,40 @@ jobs:
           git config core.quotePath false
           git fetch -q origin "$HEAD_SHA" "$BASE"
           # A push that rewrites the branch (rebase, force-push) can drop
-          # commits that develop already has. Merging the new head does not
-          # undo them, so say which ones stay on dev. Patch ids match commits
-          # that were only rebased; a squash may be listed too.
-          if [ "$EVENT" = synchronize ] && [ -n "${PREV_HEAD//0/}" ] && git fetch -q origin "$PREV_HEAD" 2>/dev/null \
-            && ! git merge-base --is-ancestor "$PREV_HEAD" "$HEAD_SHA" && git merge-base --is-ancestor "$PREV_HEAD" origin/develop; then
-            dropped=$(git cherry "$HEAD_SHA" "$PREV_HEAD" "$(git merge-base "origin/$BASE" "$PREV_HEAD")" | sed -n 's/^+ //p')
-            if [ -n "$dropped" ]; then
-              {
-                echo "⚠️ Push \`${HEAD_SHA:0:12}\` dropped commits that \`develop\` already has. Their changes stay on dev:"
-                echo
-                # shellcheck disable=SC2016  # the backticks are Markdown
-                for c in $dropped; do git log -1 --format='- `%h` %s' "$c"; done
-                echo
-                echo "To remove them from dev, push commits that revert them."
-              } > "$RUNNER_TEMP/dropped.md"
+          # commits that develop already has, and merging the new head does
+          # not undo them: list them on the pull request. Candidates come from
+          # every head of this branch that this workflow merged into develop
+          # (second parent of "Merge branch '<branch>' into develop"), minus
+          # what the new head, the base branch, or develop before that merge
+          # already had. A commit rebased into the new head (same patch id) is
+          # not listed; a merge commit is listed only if it carries its own
+          # conflict resolution. A squash may be listed too.
+          if [ "$EVENT" = synchronize ]; then
+            candidates=$(git log origin/develop --first-parent --merges -n 200 --format='%H' \
+                -F --grep="Merge branch '$BRANCH' into develop" |
+              while read -r m; do git rev-list "$m^2" "^$m^1" "^$HEAD_SHA" "^origin/$BASE"; done | awk '!seen[$0]++')
+            if [ -n "$candidates" ]; then
+              kept=$(git rev-list --no-merges "$(git merge-base "origin/$BASE" "$HEAD_SHA")..$HEAD_SHA" |
+                git diff-tree --stdin -p | git patch-id --stable | cut -d' ' -f1)
+              dropped=""
+              for c in $candidates; do
+                if [ "$(git rev-list --no-walk --count --merges "$c")" = 1 ]; then
+                  [ -n "$(git show --remerge-diff --format= "$c")" ] && dropped="$dropped $c"
+                else
+                  pid=$(git show "$c" | git patch-id --stable | cut -d' ' -f1)
+                  [ -n "$pid" ] && ! grep -qx "$pid" <<< "$kept" && dropped="$dropped $c"
+                fi
+              done
+              if [ -n "$dropped" ]; then
+                {
+                  echo "⚠️ Push \`${HEAD_SHA:0:12}\` dropped commits that \`develop\` already has. Their changes stay on dev:"
+                  echo
+                  # shellcheck disable=SC2016  # the backticks are Markdown
+                  for c in $dropped; do git log -1 --format='- `%h` %s' "$c"; done
+                  echo
+                  echo "To remove them from dev, push commits that revert them."
+                } > "$RUNNER_TEMP/dropped.md"
+              fi
             fi
           fi
           for attempt in 1 2 3 4 5; do

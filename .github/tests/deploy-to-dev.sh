@@ -8,7 +8,7 @@ set -u
 WF="${1:-$(dirname "$0")/../workflows/deploy-to-dev.yml}"
 WF="$(cd "$(dirname "$WF")" && pwd)/$(basename "$WF")"
 D=$(mktemp -d); fail=0
-export EVENT=labeled DEPLOY_CODE PREV_FAILED=false PREV_HEAD= PR=1 DEV_LABELS=on-develop
+export EVENT=labeled DEPLOY_CODE PREV_FAILED=false PR=1 DEV_LABELS=on-develop
 DEPLOY_CODE=$(yq -r '.on.workflow_call.inputs.deploy-code-paths.default' "$WF")
 yq -r '.jobs.deploy-to-dev.steps[] | select(.id == "merge") | .run' "$WF" > "$D/merge.sh"
 yq -r '.jobs.deploy-to-dev.steps[] | select(.id == "gate") | .run' "$WF" > "$D/gate.sh"
@@ -87,14 +87,33 @@ setup; merge > /dev/null; (cd "$D/o"; git checkout -q feat; git commit -q --allo
 check "$(PREV_FAILED=true sync)" merged "empty push after a failed build is built, not recorded"
 setup; merge > /dev/null; check "$(PREV_FAILED=true sync)" present "push already on develop after a failed build retries"
 # A push that drops a commit develop already has: synced, with a warning.
-setup; commit_on feat f2 second; merge > /dev/null; old=$(git -C "$D/o" rev-parse feat)
+setup; commit_on feat f2 second; merge > /dev/null
 (cd "$D/o"; git checkout -q feat; git reset -q --hard HEAD^; echo 3 > f3; git add f3; git commit -qm third; git checkout -q main)
-check "$(PREV_HEAD=$old sync)" merged "push dropping a deployed commit still syncs"
+check "$(sync)" merged "push dropping a deployed commit still syncs"
 grep -q ' second$' "$D/dropped.md" && echo "PASS dropped commit is named" || { echo "FAIL dropped warning"; cat "$D/dropped.md" 2>/dev/null; fail=1; }
-setup; commit_on feat f2 second; merge > /dev/null; old=$(git -C "$D/o" rev-parse feat); rm -f "$D/dropped.md"
+setup; commit_on feat f2 second; merge > /dev/null; rm -f "$D/dropped.md"
 (cd "$D/o"; git checkout -q feat; git commit -q --amend -m second-reworded; git checkout -q main)
-PREV_HEAD=$old sync > /dev/null; [ -s "$D/dropped.md" ] && { echo "FAIL a reworded commit is not dropped"; fail=1; } || echo "PASS reworded commit raises no warning"
-setup; rm -f "$D/dropped.md"; check "$(PREV_HEAD=0000000000000000000000000000000000000000 sync)" merged "new branch push (zero before) works"
+sync > /dev/null; [ -s "$D/dropped.md" ] && { echo "FAIL a reworded commit is not dropped"; fail=1; } || echo "PASS reworded commit raises no warning"
+setup; rm -f "$D/dropped.md"; check "$(sync)" merged "first push of a branch never on develop works"
+[ -s "$D/dropped.md" ] && { echo "FAIL no warning expected"; fail=1; } || echo "PASS no warning for a branch never on develop"
+# A deployed commit is dropped after a later push was refused (its tip never
+# reached develop): still reported, from the merged heads, not the last tip.
+setup; commit_on feat a.txt deployed-A; merge > /dev/null; commit_on feat scripts/x.sh blocked-B
+check "$(sync)" deploy_code "push touching deploy code refused"; rm -f "$D/dropped.md"
+(cd "$D/o"; git checkout -q feat; git reset -q --hard main; echo n > n.txt; git add n.txt; git commit -qm new-C; git checkout -q main)
+check "$(sync)" merged "replacement branch syncs"
+grep -q ' deployed-A$' "$D/dropped.md" && ! grep -q 'blocked-B' "$D/dropped.md" && echo "PASS deployed commit behind a refused tip is reported, the undeployed one is not" || { echo "FAIL refused-tip case"; cat "$D/dropped.md" 2>/dev/null; fail=1; }
+# Another PR's commit, brought in by merging develop into the branch, is not
+# this PR's to revert.
+setup; (cd "$D/o"; git checkout -q develop; echo x > other.txt; git add other.txt; git commit -qm other-PR-X; git checkout -q feat; git merge -q --no-edit develop; git checkout -q main); (cd "$D/w"; git fetch -q)
+merge > /dev/null; rm -f "$D/dropped.md"
+(cd "$D/o"; git checkout -q feat; git reset -q --hard main; echo f > f; git add f; git commit -qm feat-clean; git checkout -q main)
+sync > /dev/null; grep -q 'other-PR-X' "$D/dropped.md" 2>/dev/null && { echo "FAIL another PR's commit listed"; cat "$D/dropped.md"; fail=1; } || echo "PASS another PR's commit is not listed"
+# A dropped merge that carries its own conflict resolution is reported.
+setup; (cd "$D/o"; git checkout -q feat; git merge -q --no-commit develop; echo resolved-by-hand > d; git add d; git commit -qm "merge develop with a fix"; git checkout -q main); (cd "$D/w"; git fetch -q)
+merge > /dev/null; rm -f "$D/dropped.md"
+(cd "$D/o"; git checkout -q feat; git reset -q --hard main; echo f > f; git add f; git commit -qm feat-clean; git checkout -q main)
+sync > /dev/null; grep -q 'merge develop with a fix' "$D/dropped.md" 2>/dev/null && echo "PASS dropped merge resolution is reported" || { echo "FAIL dropped merge resolution"; cat "$D/dropped.md" 2>/dev/null; fail=1; }
 
 # gate
 gate() { : > "$D/out"; HEAD_REPO=$1 GITHUB_REPOSITORY=o/r SENDER=$2 SENDER_TYPE=$3 GITHUB_OUTPUT="$D/out" RUNNER_TEMP="$D" PATH="$D/bin:$PATH" bash -e "$D/gate.sh" >/dev/null 2>&1; grep '^ok=' "$D/out" | cut -d= -f2; }
@@ -102,7 +121,7 @@ mkdir -p "$D/bin"; cat > "$D/bin/gh" <<'G'
 #!/bin/bash
 # events: "<label> <login>" lines, oldest first; permissions: PERM, or triage for "triager".
 case "$*" in
-  *issues/*/events*) printf '%b\n' "${EVENTS-deploy-to-dev alice\non-develop github-actions[bot]}" ;;
+  *issues/*/events*) [ -n "$EVENTS_FAIL" ] && exit 1; printf '%b\n' "${EVENTS-deploy-to-dev alice\non-develop github-actions[bot]}" ;;
   *collaborators/triager/*) echo triage ;;
   *) echo "${PERM:-write}" ;;
 esac
@@ -122,6 +141,7 @@ grep -q 'added by `triager`' "$D/comment.md" && echo "PASS triage label comment 
 check "$(EVENT=synchronize DEV_LABELS=on-develop EVENTS='on-develop triager\non-develop github-actions[bot]' gate o/r alice User)" true "newest dev label from the workflow passes"
 check "$(EVENT=synchronize DEV_LABELS=develop-ci-failed EVENTS='develop-ci-failed bob\non-develop triager' gate o/r alice User)" true "a removed label's labeler is ignored"
 check "$(EVENT=synchronize DEV_LABELS=on-develop EVENTS='' gate o/r alice User)" false "no label history fails closed"
+check "$(EVENT=synchronize EVENTS_FAIL=1 gate o/r alice User)" false "an unreadable label history fails closed"
 # path matcher
 pt() { printf '%s\n' $1 > "$D/paths"; printf '%s\n' $2 > "$D/ch"; (export RESULT=merged PREV_FAILED=false RUNNER_TEMP="$D"; yq() { cat "$D/paths"; }; source "$D/touches.sh"; cp "$D/ch" "$D/changed.txt"; touches x && echo yes || echo no); }
 check "$(pt '**.go Dockerfile' 'cmd/a/b.go')" yes "** glob matches nested go"
@@ -196,7 +216,7 @@ grep -q 'workflow run a.yml' "$D/calls" && echo "PASS move out of a watched path
 yq -r '.jobs.deploy-to-dev.steps[] | select(.id == "report") | .run' "$WF" > "$D/report.sh"
 printf '#!/bin/bash\necho "$*" >> "%s/calls"\n' "$D" > "$D/bin/gh"; chmod +x "$D/bin/gh"
 report() { # event gate_ok result run_ok -> exit code; gh calls in $D/calls
-  rm -f "$D/calls"; echo body > "$D/comment.md"; touch "$D/calls"
+  rm -f "$D/calls" "$D/dropped.md"; echo body > "$D/comment.md"; touch "$D/calls"
   (PATH="$D/bin:$PATH" PR=1 HEAD_SHA=abc EVENT=$1 GATE_OK=$2 RESULT=$3 RUN_OK=$4 THIS_RUN=u RUNNER_TEMP="$D" GITHUB_STEP_SUMMARY=/dev/null bash -e "$D/report.sh" >/dev/null 2>&1); echo $?
 }
 labels() { grep -o -- '--[a-z]*-label [a-z-]*' "$D/calls" | paste -sd, -; }
@@ -215,6 +235,8 @@ check "$(labels)" "" "refused push: labels untouched"
 grep -q 'pr comment' "$D/calls" && echo "PASS refused push comments" || { echo "FAIL refused push comment"; fail=1; }
 check "$(report synchronize true deploy_code '')" 0 "deploy-code push does not fail the run"
 check "$(labels)" "" "deploy-code push: labels untouched"
+check "$(echo warn > "$D/dropped.md.keep"; (PATH="$D/bin:$PATH" PR=1 HEAD_SHA=abc EVENT=synchronize GATE_OK=true RESULT=unchanged RUN_OK="" THIS_RUN=u RUNNER_TEMP="$D" GITHUB_STEP_SUMMARY=/dev/null bash -c 'mv "$RUNNER_TEMP/dropped.md.keep" "$RUNNER_TEMP/dropped.md"; rm -f "$RUNNER_TEMP/calls"; bash -e "$RUNNER_TEMP/report.sh"' >/dev/null 2>&1); grep -c 'pr comment' "$D/calls")" 1 "dropped-commit warning is posted even when nothing is deployed"
+rm -f "$D/dropped.md"
 for r in unchanged recorded; do
   check "$(report synchronize true $r '')" 0 "$r push passes"
   check "$(wc -l < "$D/calls" | tr -d ' ')" 0 "$r push: no comment, no label"
