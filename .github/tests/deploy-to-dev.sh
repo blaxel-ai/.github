@@ -175,6 +175,7 @@ case "\$*" in
   "run list --workflow "*" --limit 1 "*) echo 100 ;;
   "workflow run "*) exit 0 ;;
   "run list --workflow "*"databaseId > "*) echo "101 $S" ;;
+  "run view 101 --json event "*) echo "\${EV101:-workflow_dispatch}" ;;
   "run view 101 "*) echo "completed \${C101:-success}" ;;
   "run view 201 "*) echo "completed success" ;;
   "api repos/o/r/actions/runs/101 "*) echo 2026-01-01T00:00:00Z ;;
@@ -192,6 +193,16 @@ echo 'raise SystemExit("planted re.py ran")' > re.py
 run 'a.yml > b.yml' > /dev/null
 grep -q 'workflow run a.yml' "$D/calls" && echo "PASS a re.py in the merged tree is not imported" || { echo "FAIL planted re.py ran"; fail=1; }
 rm -f re.py
+grep -q 'workflow run b.yml' "$D/calls" && { echo "FAIL > dispatched the downstream"; fail=1; } || echo "PASS > leaves the downstream to the upstream"
+check "$(run 'a.yml then b.yml')" true "then: dispatch the downstream after a green upstream"
+grep -q 'workflow run b.yml --ref develop -f upstream_run=101' "$D/calls" && echo "PASS then dispatches the downstream with the upstream run" || { echo "FAIL then dispatch"; cat "$D/calls"; fail=1; }
+grep -q '`b.yml` | \[201\]' "$D/comment.md" && echo "PASS then downstream row" || { echo "FAIL then downstream row"; cat "$D/comment.md"; fail=1; }
+check "$(EV101=push run 'a.yml then b.yml')" true "then: a push-started upstream fires workflow_run itself"
+grep -q 'workflow run b.yml' "$D/calls" && { echo "FAIL then dispatched after a push run"; fail=1; } || echo "PASS then does not dispatch twice after a push run"
+check "$(C101=failure run 'a.yml then b.yml')" false "then: upstream failure fails"
+grep -q 'workflow run b.yml' "$D/calls" && { echo "FAIL then dispatched after a failure"; fail=1; } || echo "PASS then does not dispatch after a failure"
+check "$(run 'c.yml -f job=all then b.yml')" true "then with dispatch inputs"
+grep -q 'workflow run c.yml --ref develop -f job=all$' "$D/calls" && echo "PASS then keeps the upstream inputs apart" || { echo "FAIL then inputs"; cat "$D/calls"; fail=1; }
 check "$(C101=failure run 'a.yml > b.yml')" false "upstream failure fails"
 check "$(DOWN='' run 'a.yml > b.yml')" false "missing downstream fails closed"
 printf 'on:\n  push:\n    paths: ["docs/**"]\n' > .github/workflows/a.yml

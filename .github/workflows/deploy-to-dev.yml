@@ -23,9 +23,9 @@
 #      develop. Another run pushing first is retried on top.
 #   2. A push made with the workflow token starts no other workflow, so this
 #      dispatches on develop the workflows a push would have run (dev-workflows;
-#      one whose on.push.paths the merge does not touch is skipped), follows the
-#      runs they start (workflow_run, or a dispatch such as a deploy), and
-#      waits for all of them. After a failed
+#      one whose on.push.paths the merge does not touch is skipped), starts
+#      or follows the runs that come after them (a deploy), and waits for all
+#      of them. After a failed
 #      build (`develop-ci-failed`) every listed workflow runs, skipped or not.
 #   3. Comments the result and sets the label: `on-develop` on success,
 #      `develop-ci-failed` on a failed build or a conflict.
@@ -63,10 +63,12 @@ on:
         description: >-
           What a push to develop runs, one workflow per line, dispatched on
           develop. "a.yml -f key=value": dispatch inputs (gh workflow run flags).
-          "a.yml > b.yml": a.yml starts b.yml (workflow_run, or a.yml dispatches
-          it, e.g. a deploy); b.yml is
-          awaited too, found by its run-name, which must contain
-          "[run <a.yml run id>]".
+          "a.yml > b.yml": a.yml dispatches b.yml itself (e.g. a deploy); b.yml
+          is awaited too. "a.yml then b.yml": after a green a.yml, this workflow
+          dispatches b.yml on develop with -f upstream_run=<a.yml run id>, for a
+          b.yml that a push starts through workflow_run (a run started with the
+          workflow token fires no workflow_run). Either way b.yml is found by
+          its run-name, which must contain "[run <a.yml run id>]".
         type: string
         required: true
       deploy-code-paths:
@@ -420,10 +422,10 @@ jobs:
               --jq ".[] | select(.databaseId > $2) | \"\(.databaseId) \(.headSha)\"" | sort -n |
               while read -r id sha; do contains "$sha" && { echo "$id"; break; }; done
           }
-          # downstream <workflow> <upstream id>: the run the upstream run started,
-          # through workflow_run or a dispatch. A workflow_run run carries the
-          # default branch's head, not develop's, so runs are found by their
-          # run-name, which names the upstream run: "[run <id>]".
+          # downstream <workflow> <upstream id>: the run that follows the upstream
+          # run. A workflow_run run carries the default branch's head, not
+          # develop's, so runs are found by their run-name, which names the
+          # upstream run: "[run <id>]".
           downstream() {
             for _ in $(seq 1 30); do
               id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$1/runs?per_page=50" \
@@ -439,8 +441,15 @@ jobs:
           while IFS= read -r line; do
             line=$(echo "$line" | xargs)
             [ -n "$line" ] || continue
-            read -r wf args <<< "${line%%>*}"
-            next=""; [[ "$line" == *">"* ]] && next=$(echo "${line#*>}" | xargs)
+            # "a.yml > b.yml": a.yml starts b.yml. "a.yml then b.yml": this
+            # dispatches b.yml after a green a.yml.
+            next=""; mode=""
+            if [[ "$line" == *" then "* ]]; then
+              next=$(echo "${line#* then }" | xargs); mode=dispatch; line=${line%% then *}
+            elif [[ "$line" == *">"* ]]; then
+              next=$(echo "${line#*>}" | xargs); mode=follow; line=${line%%>*}
+            fi
+            read -r wf args <<< "$line"
             if ! touches "$wf"; then
               echo "| \`$wf\` | skipped: the merge touches none of its paths | ➖ |" >> "$RUNNER_TEMP/rows.md"
               continue
@@ -468,6 +477,13 @@ jobs:
             mark=$([ "$conclusion" = success ] && echo "✅" || echo "❌")
             row "$wf" "[$id]($RUN_URL/$id)$via" "$mark $conclusion"
             if [ -n "$next" ] && [ "$conclusion" = success ]; then
+              # A run started by a push (a newer develop build that superseded
+              # ours) fires workflow_run itself: dispatching too would run twice.
+              if [ "$mode" = dispatch ] && [ "$(gh run view "$id" --json event --jq .event)" != push ]; then
+                if ! gh workflow run "$next" --ref develop -f upstream_run="$id"; then
+                  row "$next" "dispatch failed" "❌ failed"; continue
+                fi
+              fi
               did=$(downstream "$next" "$id")
               if [ -z "$did" ]; then row "$next" "no run started after [$id]($RUN_URL/$id)" "❌ missing"; continue; fi
               dc=$(wait_run "$did")

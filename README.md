@@ -41,9 +41,11 @@ jobs:
     with:
       # What a push to develop runs, one workflow per line:
       #   "a.yml -f key=value"  dispatch inputs
-      #   "a.yml > b.yml"       a.yml starts b.yml (workflow_run or a
-      #                         dispatch, e.g. a deploy); b.yml's
-      #                         run-name must contain "[run <a.yml run id>]"
+      #   "a.yml > b.yml"       a.yml dispatches b.yml itself (a deploy)
+      #   "a.yml then b.yml"    b.yml runs on workflow_run after a.yml: this
+      #                         workflow dispatches it after a green a.yml,
+      #                         with -f upstream_run=<a.yml run id>
+      #   b.yml's run-name must contain "[run <a.yml run id>]" either way
       dev-workflows: release.yml
       # Optional: paths a push may not bring to develop without a fresh label
       # (grep -E). Default: '^\.github/|^scripts/|(^|/)Makefile$|\.mk$'
@@ -54,6 +56,7 @@ Then:
 
 - Create the labels `deploy-to-dev`, `on-develop` and `develop-ci-failed` in the repo.
 - Each workflow in `dev-workflows` needs `workflow_dispatch:` in its `on:` block.
+- A `then` workflow also needs `workflow_dispatch:` with an `upstream_run` input. A run the workflow token starts fires no `workflow_run`, so it must read the commit and artifacts from that run, and accept it only from a green run of the upstream workflow on `develop`.
 - Run `gh actions-lock` and commit `.github/workflows/actions.lock`.
 - It only works once the caller is on the default branch: `pull_request_target` runs the default branch's copy.
 
