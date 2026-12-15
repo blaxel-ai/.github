@@ -40,9 +40,13 @@
 #   - fork pull requests are refused (the job does not run for their pushes);
 #   - only a person with write or admin access may label or push: bots and
 #     lower access are refused, with a comment;
+#   - a push syncs only if the newest dev label on the pull request came from
+#     this workflow or a person with write access (triage can add labels too);
 #   - a push may not change deploy code (deploy-code-paths: .github/, scripts,
 #     Makefiles by default) on a label granted earlier: that needs a fresh label;
 #   - the token may not push .github/workflows/ at all: such a merge is refused.
+#   A push that drops commits develop already has (rebase, force-push) still
+#   syncs, and the pull request is told which changes stay on dev.
 #
 # Contract for the dev-workflows. The dispatched run builds develop's tip at
 # dispatch time, which may already hold a newer merge from another pull
@@ -118,6 +122,9 @@ jobs:
       # The labeled or pushed commit, not the branch tip at run time.
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       BASE: ${{ github.event.pull_request.base.ref }}
+      # The last dev build of this pull request failed: build everything again.
+      PREV_FAILED: ${{ contains(github.event.pull_request.labels.*.name, 'develop-ci-failed') }}
+      DEV_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
       DEV_WORKFLOWS: ${{ inputs.dev-workflows }}
       DEPLOY_CODE: ${{ inputs.deploy-code-paths }}
     steps:
@@ -147,11 +154,35 @@ jobs:
           if [ "$SENDER_TYPE" = Bot ] || [[ "$SENDER" == *'[bot]' ]]; then
             refuse "the bot \`$SENDER\` did it"
           fi
-          perm=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$SENDER/permission" --jq .permission 2>/dev/null || echo unknown)
+          can_write() { # login -> its permission, or unknown
+            gh api "repos/$GITHUB_REPOSITORY/collaborators/$1/permission" --jq .permission 2>/dev/null || echo unknown
+          }
+          perm=$(can_write "$SENDER")
           case "$perm" in
-            admin|write) echo "ok=true" >> "$GITHUB_OUTPUT" ;;
+            admin|write) ;;
             *) refuse "\`$SENDER\` has \`$perm\` access, write is needed" ;;
           esac
+          # A push syncs only because a dev label is on the pull request. Triage
+          # can add those labels too, so the newest one still on it must come
+          # from this workflow (github-actions[bot]) or a person with write access.
+          if [ "$EVENT" = synchronize ]; then
+            # All pages or nothing: a partial history could end on an older approval.
+            events=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/events" --paginate \
+              --jq '.[] | select(.event == "labeled") | "\(.label.name) \(.actor.login)"') ||
+              refuse "the label history could not be read"
+            labeler=$(echo "$events" |
+              while read -r name login; do
+                [[ "$name" =~ ^(deploy-to-dev|on-develop|develop-ci-failed)$ && ",$DEV_LABELS," == *",$name,"* ]] && echo "$login"
+              done | tail -n 1)
+            [ -n "$labeler" ] || refuse "who added its dev label could not be checked"
+            if [ "$labeler" != "github-actions[bot]" ]; then
+              case "$(can_write "$labeler")" in
+                admin|write) ;;
+                *) refuse "its dev label was added by \`$labeler\`, who has no write access" ;;
+              esac
+            fi
+          fi
+          echo "ok=true" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v4.4.0
         if: steps.gate.outputs.ok == 'true'
@@ -176,12 +207,49 @@ jobs:
           # File lists in comments show raw names, not octal escapes.
           git config core.quotePath false
           git fetch -q origin "$HEAD_SHA" "$BASE"
+          # A push that rewrites the branch (rebase, force-push) can drop
+          # commits that develop already has, and merging the new head does
+          # not undo them: list them on the pull request. Candidates come from
+          # every head of this branch that this workflow merged into develop
+          # (second parent of "Merge branch '<branch>' into develop"), minus
+          # what the new head, the base branch, or develop before that merge
+          # already had. A commit rebased into the new head (same patch id) is
+          # not listed; a merge commit is listed only if it carries its own
+          # conflict resolution. A squash may be listed too.
+          if [ "$EVENT" = synchronize ]; then
+            candidates=$(git log origin/develop --first-parent --merges -n 200 --format='%H' \
+                -F --grep="Merge branch '$BRANCH' into develop" |
+              while read -r m; do git rev-list "$m^2" "^$m^1" "^$HEAD_SHA" "^origin/$BASE"; done | awk '!seen[$0]++')
+            if [ -n "$candidates" ]; then
+              kept=$(git rev-list --no-merges "$(git merge-base "origin/$BASE" "$HEAD_SHA")..$HEAD_SHA" |
+                git diff-tree --stdin -p | git patch-id --stable | cut -d' ' -f1)
+              dropped=""
+              for c in $candidates; do
+                if [ "$(git rev-list --no-walk --count --merges "$c")" = 1 ]; then
+                  [ -n "$(git show --remerge-diff --format= "$c")" ] && dropped="$dropped $c"
+                else
+                  pid=$(git show "$c" | git patch-id --stable | cut -d' ' -f1)
+                  [ -n "$pid" ] && ! grep -qx "$pid" <<< "$kept" && dropped="$dropped $c"
+                fi
+              done
+              if [ -n "$dropped" ]; then
+                {
+                  echo "⚠️ Push \`${HEAD_SHA:0:12}\` dropped commits that \`develop\` already has. Their changes stay on dev:"
+                  echo
+                  # shellcheck disable=SC2016  # the backticks are Markdown
+                  for c in $dropped; do git log -1 --format='- `%h` %s' "$c"; done
+                  echo
+                  echo "To remove them from dev, push commits that revert them."
+                } > "$RUNNER_TEMP/dropped.md"
+              fi
+            fi
+          fi
           for attempt in 1 2 3 4 5; do
             git fetch -q origin develop
             git checkout -q -B develop origin/develop
             before=$(git rev-parse HEAD)
             if git merge-base --is-ancestor "$HEAD_SHA" HEAD; then
-              if [ "$EVENT" = synchronize ]; then
+              if [ "$EVENT" = synchronize ] && [ "$PREV_FAILED" != true ]; then
                 echo "develop already has ${HEAD_SHA}: nothing to deploy."
                 echo "result=unchanged" >> "$GITHUB_OUTPUT"
               else
@@ -239,8 +307,9 @@ jobs:
               exit 0
             fi
             result=merged
-            if [ "$EVENT" = synchronize ] && [ "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse "$before^{tree}")" ]; then
+            if [ "$EVENT" = synchronize ] && [ "$PREV_FAILED" != true ] && [ "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse "$before^{tree}")" ]; then
               # A rebase with no content change: record it, nothing to build.
+              # After a failed build it is a retry (an empty commit): build.
               result=recorded
             fi
             # Name the branch ref: a tag called develop would make the push
@@ -274,7 +343,6 @@ jobs:
         if: steps.merge.outputs.result == 'merged' || steps.merge.outputs.result == 'present'
         env:
           RESULT: ${{ steps.merge.outputs.result }}
-          PREV_FAILED: ${{ contains(github.event.pull_request.labels.*.name, 'develop-ci-failed') }}
           BEFORE: ${{ steps.merge.outputs.before }}
           SHA: ${{ steps.merge.outputs.sha }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs
@@ -438,6 +506,7 @@ jobs:
             [ -z "$add" ] || gh pr edit "$PR" --add-label "$add" || true
             for l in "$@"; do gh pr edit "$PR" --remove-label "$l" || true; done
           }
+          if [ -s "$RUNNER_TEMP/dropped.md" ]; then gh pr comment "$PR" --body-file "$RUNNER_TEMP/dropped.md" || true; fi
           # A push with nothing new for develop: nothing to say.
           case "$RESULT" in unchanged|recorded) echo "Push $HEAD_SHA: $RESULT, no deploy."; exit 0 ;; esac
           if [ ! -s "$RUNNER_TEMP/comment.md" ]; then
