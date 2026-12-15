@@ -173,19 +173,21 @@ cat > "$D/bin/gh" <<G
 echo "\$*" >> "$D/calls"
 case "\$*" in
   "run list --workflow "*" --limit 1 "*) echo 100 ;;
+  "workflow run b.yml "*) touch "$D/dispatched" ;;
   "workflow run "*) exit 0 ;;
   "run list --workflow "*"databaseId > "*) echo "101 $S" ;;
   "run view 101 --json event "*) echo "\${EV101:-workflow_dispatch}" ;;
   "run view 101 "*) echo "completed \${C101:-success}" ;;
   "run view 201 "*) echo "completed success" ;;
   "api repos/o/r/actions/runs/101 "*) echo 2026-01-01T00:00:00Z ;;
-  "api repos/o/r/actions/workflows/b.yml/runs"*) echo "\${DOWN-201}" ;;
+  # LATE=1: b.yml has no run until this workflow dispatches it.
+  "api repos/o/r/actions/workflows/b.yml/runs"*) if [ -n "\${LATE:-}" ] && [ ! -f "$D/dispatched" ]; then echo; else echo "\${DOWN-201}"; fi ;;
   "api repos/o/r/compare/"*) echo ahead ;;
   *) echo "unexpected: \$*" >&2; exit 1 ;;
 esac
 G
 chmod +x "$D/bin/"*
-run() { rm -f "$D/out" "$D/calls" "$D/comment.md"; (PATH="$D/bin:$PATH" GITHUB_REPOSITORY=o/r GITHUB_OUTPUT="$D/out" RUNNER_TEMP="$D" RESULT=${RESULT:-merged} PREV_FAILED=${PREV_FAILED:-false} BEFORE=$B SHA=$S BRANCH=feat HEAD_SHA=$S RUN_URL=u DEV_WORKFLOWS="$1" bash -e "$D/run.sh" >/dev/null 2>"$D/err"); grep '^ok=' "$D/out" | cut -d= -f2; }
+run() { rm -f "$D/out" "$D/calls" "$D/comment.md" "$D/dispatched"; (PATH="$D/bin:$PATH" GITHUB_REPOSITORY=o/r GITHUB_OUTPUT="$D/out" RUNNER_TEMP="$D" RESULT=${RESULT:-merged} PREV_FAILED=${PREV_FAILED:-false} BEFORE=$B SHA=$S BRANCH=feat HEAD_SHA=$S RUN_URL=u DEV_WORKFLOWS="$1" bash -e "$D/run.sh" >/dev/null 2>"$D/err"); grep '^ok=' "$D/out" | cut -d= -f2; }
 check "$(run 'a.yml > b.yml')" true "dispatch + follow downstream succeeds"
 grep -q '`b.yml` | \[201\]' "$D/comment.md" && echo "PASS downstream row" || { echo "FAIL downstream row"; cat "$D/comment.md"; fail=1; }
 grep -q 'workflows/b.yml/runs?per_page' "$D/calls" && echo "PASS downstream also finds dispatched runs (no event filter)" || { echo "FAIL downstream filters on event"; fail=1; }
@@ -194,11 +196,13 @@ run 'a.yml > b.yml' > /dev/null
 grep -q 'workflow run a.yml' "$D/calls" && echo "PASS a re.py in the merged tree is not imported" || { echo "FAIL planted re.py ran"; fail=1; }
 rm -f re.py
 grep -q 'workflow run b.yml' "$D/calls" && { echo "FAIL > dispatched the downstream"; fail=1; } || echo "PASS > leaves the downstream to the upstream"
-check "$(run 'a.yml then b.yml')" true "then: dispatch the downstream after a green upstream"
+check "$(LATE=1 run 'a.yml then b.yml')" true "then: dispatch the downstream after a green upstream"
 grep -q 'workflow run b.yml --ref develop -f upstream_run=101' "$D/calls" && echo "PASS then dispatches the downstream with the upstream run" || { echo "FAIL then dispatch"; cat "$D/calls"; fail=1; }
 grep -q '`b.yml` | \[201\]' "$D/comment.md" && echo "PASS then downstream row" || { echo "FAIL then downstream row"; cat "$D/comment.md"; fail=1; }
 check "$(EV101=push run 'a.yml then b.yml')" true "then: a push-started upstream fires workflow_run itself"
 grep -q 'workflow run b.yml' "$D/calls" && { echo "FAIL then dispatched after a push run"; fail=1; } || echo "PASS then does not dispatch twice after a push run"
+check "$(DOWN=201 run 'a.yml then b.yml')" true "then: a downstream already started for this run is followed"
+grep -q 'workflow run b.yml' "$D/calls" && { echo "FAIL then dispatched a downstream that already exists"; fail=1; } || echo "PASS then does not dispatch twice for a shared build"
 check "$(C101=failure run 'a.yml then b.yml')" false "then: upstream failure fails"
 grep -q 'workflow run b.yml' "$D/calls" && { echo "FAIL then dispatched after a failure"; fail=1; } || echo "PASS then does not dispatch after a failure"
 check "$(run 'c.yml -f job=all then b.yml')" true "then with dispatch inputs"
