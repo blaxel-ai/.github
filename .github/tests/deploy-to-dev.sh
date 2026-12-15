@@ -8,7 +8,7 @@ set -u
 WF="${1:-$(dirname "$0")/../workflows/deploy-to-dev.yml}"
 WF="$(cd "$(dirname "$WF")" && pwd)/$(basename "$WF")"
 D=$(mktemp -d); fail=0
-export EVENT=labeled DEPLOY_CODE
+export EVENT=labeled DEPLOY_CODE PREV_FAILED=false PREV_HEAD= PR=1 DEV_LABELS=on-develop
 DEPLOY_CODE=$(yq -r '.on.workflow_call.inputs.deploy-code-paths.default' "$WF")
 yq -r '.jobs.deploy-to-dev.steps[] | select(.id == "merge") | .run' "$WF" > "$D/merge.sh"
 yq -r '.jobs.deploy-to-dev.steps[] | select(.id == "gate") | .run' "$WF" > "$D/gate.sh"
@@ -82,9 +82,32 @@ check "$(DEPLOY_CODE='' sync)" workflows "empty deploy-code-paths: workflow chan
 setup; merge > /dev/null; commit_on feat d; check "$(sync)" conflict "push with a conflict"
 grep -q 'and push: the push deploys again' "$D/comment.md" && echo "PASS conflict comment says a push retries" || { echo "FAIL conflict wording"; fail=1; }
 
+# After a failed build (develop-ci-failed), a push retries even with nothing new.
+setup; merge > /dev/null; (cd "$D/o"; git checkout -q feat; git commit -q --allow-empty -m retry; git checkout -q main)
+check "$(PREV_FAILED=true sync)" merged "empty push after a failed build is built, not recorded"
+setup; merge > /dev/null; check "$(PREV_FAILED=true sync)" present "push already on develop after a failed build retries"
+# A push that drops a commit develop already has: synced, with a warning.
+setup; commit_on feat f2 second; merge > /dev/null; old=$(git -C "$D/o" rev-parse feat)
+(cd "$D/o"; git checkout -q feat; git reset -q --hard HEAD^; echo 3 > f3; git add f3; git commit -qm third; git checkout -q main)
+check "$(PREV_HEAD=$old sync)" merged "push dropping a deployed commit still syncs"
+grep -q ' second$' "$D/dropped.md" && echo "PASS dropped commit is named" || { echo "FAIL dropped warning"; cat "$D/dropped.md" 2>/dev/null; fail=1; }
+setup; commit_on feat f2 second; merge > /dev/null; old=$(git -C "$D/o" rev-parse feat); rm -f "$D/dropped.md"
+(cd "$D/o"; git checkout -q feat; git commit -q --amend -m second-reworded; git checkout -q main)
+PREV_HEAD=$old sync > /dev/null; [ -s "$D/dropped.md" ] && { echo "FAIL a reworded commit is not dropped"; fail=1; } || echo "PASS reworded commit raises no warning"
+setup; rm -f "$D/dropped.md"; check "$(PREV_HEAD=0000000000000000000000000000000000000000 sync)" merged "new branch push (zero before) works"
+
 # gate
 gate() { : > "$D/out"; HEAD_REPO=$1 GITHUB_REPOSITORY=o/r SENDER=$2 SENDER_TYPE=$3 GITHUB_OUTPUT="$D/out" RUNNER_TEMP="$D" PATH="$D/bin:$PATH" bash -e "$D/gate.sh" >/dev/null 2>&1; grep '^ok=' "$D/out" | cut -d= -f2; }
-mkdir -p "$D/bin"; printf '#!/bin/bash\necho "${PERM:-write}"\n' > "$D/bin/gh"; chmod +x "$D/bin/gh"
+mkdir -p "$D/bin"; cat > "$D/bin/gh" <<'G'
+#!/bin/bash
+# events: "<label> <login>" lines, oldest first; permissions: PERM, or triage for "triager".
+case "$*" in
+  *issues/*/events*) printf '%b\n' "${EVENTS-deploy-to-dev alice\non-develop github-actions[bot]}" ;;
+  *collaborators/triager/*) echo triage ;;
+  *) echo "${PERM:-write}" ;;
+esac
+G
+chmod +x "$D/bin/gh"
 check "$(gate o/r alice User)" true "write user from same repo passes"
 check "$(gate fork/r alice User)" false "fork refused"
 check "$(gate o/r devin-ai-integration[bot] Bot)" false "bot refused"
@@ -94,6 +117,11 @@ check "$(EVENT=synchronize HEAD_SHA=0123456789abcdef gate o/r devin-ai-integrati
 grep -q '^⏸️ Push `0123456789ab` was not synced' "$D/comment.md" && echo "PASS refused push comment" || { echo "FAIL refused push comment"; cat "$D/comment.md"; fail=1; }
 check "$(EVENT=synchronize PERM=read HEAD_SHA=0123456789abcdef gate o/r bob User)" false "read-only push refused"
 check "$(EVENT=synchronize gate o/r alice User)" true "write push passes"
+check "$(EVENT=synchronize DEV_LABELS=on-develop EVENTS='on-develop triager' gate o/r alice User)" false "push on a dev label added by triage refused"
+grep -q 'added by `triager`' "$D/comment.md" && echo "PASS triage label comment names who" || { echo "FAIL triage label comment"; cat "$D/comment.md"; fail=1; }
+check "$(EVENT=synchronize DEV_LABELS=on-develop EVENTS='on-develop triager\non-develop github-actions[bot]' gate o/r alice User)" true "newest dev label from the workflow passes"
+check "$(EVENT=synchronize DEV_LABELS=develop-ci-failed EVENTS='develop-ci-failed bob\non-develop triager' gate o/r alice User)" true "a removed label's labeler is ignored"
+check "$(EVENT=synchronize DEV_LABELS=on-develop EVENTS='' gate o/r alice User)" false "no label history fails closed"
 # path matcher
 pt() { printf '%s\n' $1 > "$D/paths"; printf '%s\n' $2 > "$D/ch"; (export RESULT=merged PREV_FAILED=false RUNNER_TEMP="$D"; yq() { cat "$D/paths"; }; source "$D/touches.sh"; cp "$D/ch" "$D/changed.txt"; touches x && echo yes || echo no); }
 check "$(pt '**.go Dockerfile' 'cmd/a/b.go')" yes "** glob matches nested go"
