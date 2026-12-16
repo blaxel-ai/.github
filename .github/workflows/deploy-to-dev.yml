@@ -78,6 +78,12 @@ on:
           secrets. Empty disables the check.
         type: string
         default: '^\.github/|^scripts/|(^|/)Makefile$|\.mk$'
+      runs-on:
+        description: >-
+          Runner label for the job, for callers whose other jobs run on
+          self-hosted runners.
+        type: string
+        default: ubuntu-latest
 
 permissions: {}
 
@@ -109,7 +115,7 @@ jobs:
           || format('run-{0}', github.run_id)
         }}
       cancel-in-progress: false
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 200
     permissions:
       contents: write

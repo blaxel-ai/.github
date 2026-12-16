@@ -256,5 +256,8 @@ for r in unchanged recorded; do
   check "$(report synchronize true $r '')" 0 "$r push passes"
   check "$(wc -l < "$D/calls" | tr -d ' ')" 0 "$r push: no comment, no label"
 done
+# The runner is the caller's choice, GitHub-hosted unless it says otherwise.
+check "$(yq -r '.on.workflow_call.inputs.runs-on.default' "$WF")" ubuntu-latest "runs-on input defaults to ubuntu-latest"
+check "$(yq -r '.jobs.deploy-to-dev.runs-on' "$WF")" '${{ inputs.runs-on }}' "job runs on the runs-on input"
 rm -rf "$D"
 [ "$fail" = 0 ] && echo "All checks passed." || { echo "Some checks FAILED."; exit 1; }
