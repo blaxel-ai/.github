@@ -138,6 +138,38 @@ jobs:
     steps:
       # A caller can pick its own runner (runs-on): stop before touching develop
       # if that image lacks a tool the steps below rely on.
+      # Self-hosted images may lack gh and yq: fetch pinned, checksum-checked
+      # releases into RUNNER_TEMP. Hosted runners already have both and skip this.
+      - name: Install gh and yq if the runner lacks them
+        env:
+          GH_VERSION: "2.106.1"
+          GH_SHA256_AMD64: "1bbab1a7006c882dcfb729ea48dd592958b0a681b38da26692018f941955266d"
+          GH_SHA256_ARM64: "b661012cb007e5bb27ddc95946c1a4280d266f93af0c99cae7623b7480b72024"
+          YQ_VERSION: "4.54.3"
+          YQ_SHA256_AMD64: "129534601871538efe0ba4c5e62a34fb1d5f469bcb975c4fddeb467d82974973"
+          YQ_SHA256_ARM64: "89f69310b61b68d1245065a1241d1fc843f7a36cd6103ffd77ad987613bd1b67"
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64|amd64) arch=amd64; gh_sha=$GH_SHA256_AMD64; yq_sha=$YQ_SHA256_AMD64 ;;
+            aarch64|arm64) arch=arm64; gh_sha=$GH_SHA256_ARM64; yq_sha=$YQ_SHA256_ARM64 ;;
+            *) echo "::error::unsupported architecture $(uname -m)"; exit 1 ;;
+          esac
+          bin="$RUNNER_TEMP/tools-bin"; mkdir -p "$bin"
+          if ! command -v gh >/dev/null; then
+            a="gh_${GH_VERSION}_linux_${arch}"
+            curl -fsSLo "$RUNNER_TEMP/$a.tar.gz" "https://github.com/cli/cli/releases/download/v${GH_VERSION}/$a.tar.gz"
+            echo "$gh_sha  $RUNNER_TEMP/$a.tar.gz" | sha256sum --check --strict
+            tar -xzf "$RUNNER_TEMP/$a.tar.gz" -C "$RUNNER_TEMP"
+            install -m 0755 "$RUNNER_TEMP/$a/bin/gh" "$bin/gh"
+            rm -rf "${RUNNER_TEMP:?}/$a" "${RUNNER_TEMP:?}/$a.tar.gz"
+          fi
+          if ! command -v yq >/dev/null; then
+            curl -fsSLo "$bin/yq" "https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}/yq_linux_${arch}"
+            echo "$yq_sha  $bin/yq" | sha256sum --check --strict
+            chmod 0755 "$bin/yq"
+          fi
+          echo "$bin" >> "$GITHUB_PATH"
       - name: Check the runner has the tools this job uses
         env:
           RUNS_ON: ${{ inputs.runs-on }}

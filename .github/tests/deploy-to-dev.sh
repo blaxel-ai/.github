@@ -261,7 +261,14 @@ tc() { printf 'src/**\n' > "$D/paths"; printf 'src/a.go\n' > "$D/changed.txt"; (
 check "$(tc 'yq() { cat "$D/paths"; }')" 0 "touches: matching path is 0"
 check "$(tc 'yq() { return 1; }')" 2 "touches: yq failure is 2, not a skip"
 check "$(tc 'yq() { cat "$D/paths"; }; python3() { return 127; }')" 2 "touches: missing python3 is 2, not a skip"
-check "$(yq -r '.jobs.deploy-to-dev.steps[0].run' "$WF" | grep -c 'for t in git gh jq yq python3')" 1 "first step checks the runner tools"
+check "$(yq -r '.jobs.deploy-to-dev.steps[1].run' "$WF" | grep -c 'for t in git gh jq yq python3')" 1 "second step checks the runner tools"
+# The install step: with gh and yq already on PATH it downloads nothing.
+yq -r '.jobs.deploy-to-dev.steps[0].run' "$WF" > "$D/install.sh"
+inst() { (export RUNNER_TEMP="$D/it" GITHUB_PATH="$D/gp" $(yq -r '.jobs.deploy-to-dev.steps[0].env | to_entries | .[] | .key + "=" + .value' "$WF" | tr '\n' ' '); mkdir -p "$RUNNER_TEMP"; curl() { echo CURL >> "$D/curls"; return 1; }; export -f curl; bash -e "$D/install.sh" >/dev/null 2>&1; echo $?); }
+: > "$D/curls"; check "$(inst)" 0 "install: tools present, step passes"; check "$(wc -l < "$D/curls" | tr -d ' ')" 0 "install: tools present, nothing downloaded"
+# Pinned checksums: 64 hex chars each.
+check "$(yq -r '.jobs.deploy-to-dev.steps[0].env | to_entries | .[] | select(.key | test("SHA256")) | .value' "$WF" | grep -cE '^[0-9a-f]{64}$')" 4 "install: 4 pinned sha256 checksums"
+
 # The runner is the caller's choice, GitHub-hosted unless it says otherwise.
 check "$(yq -r '.on.workflow_call.inputs.runs-on.default' "$WF")" ubuntu-latest "runs-on input defaults to ubuntu-latest"
 check "$(yq -r '.jobs.deploy-to-dev.runs-on' "$WF")" '${{ inputs.runs-on }}' "job runs on the runs-on input"
