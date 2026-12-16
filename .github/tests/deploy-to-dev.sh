@@ -256,6 +256,12 @@ for r in unchanged recorded; do
   check "$(report synchronize true $r '')" 0 "$r push passes"
   check "$(wc -l < "$D/calls" | tr -d ' ')" 0 "$r push: no comment, no label"
 done
+# A broken yq or python3 must not read as "no paths touched" (that would skip a build).
+tc() { printf 'src/**\n' > "$D/paths"; printf 'src/a.go\n' > "$D/changed.txt"; (export RESULT=merged PREV_FAILED=false RUNNER_TEMP="$D"; eval "$1"; source "$D/touches.sh"; touches x; echo $?); }
+check "$(tc 'yq() { cat "$D/paths"; }')" 0 "touches: matching path is 0"
+check "$(tc 'yq() { return 1; }')" 2 "touches: yq failure is 2, not a skip"
+check "$(tc 'yq() { cat "$D/paths"; }; python3() { return 127; }')" 2 "touches: missing python3 is 2, not a skip"
+check "$(yq -r '.jobs.deploy-to-dev.steps[0].run' "$WF" | grep -c 'for t in git gh jq yq python3')" 1 "first step checks the runner tools"
 # The runner is the caller's choice, GitHub-hosted unless it says otherwise.
 check "$(yq -r '.on.workflow_call.inputs.runs-on.default' "$WF")" ubuntu-latest "runs-on input defaults to ubuntu-latest"
 check "$(yq -r '.jobs.deploy-to-dev.runs-on' "$WF")" '${{ inputs.runs-on }}' "job runs on the runs-on input"

@@ -136,6 +136,18 @@ jobs:
       DEV_WORKFLOWS: ${{ inputs.dev-workflows }}
       DEPLOY_CODE: ${{ inputs.deploy-code-paths }}
     steps:
+      # A caller can pick its own runner (runs-on): stop before touching develop
+      # if that image lacks a tool the steps below rely on.
+      - name: Check the runner has the tools this job uses
+        env:
+          RUNS_ON: ${{ inputs.runs-on }}
+        run: |
+          missing=""
+          for t in git gh jq yq python3; do command -v "$t" >/dev/null || missing="$missing $t"; done
+          if [ -n "$missing" ]; then
+            echo "::error::runner '$RUNS_ON' lacks:$missing. Install them or use another runs-on."
+            exit 1
+          fi
       - name: Check the pull request and who labeled or pushed
         id: gate
         env:
@@ -367,9 +379,10 @@ jobs:
           # on.push.paths (GitHub's glob rules; a later "!pattern" excludes).
           # A relabel (present) or a push after a failed build runs everything:
           # what failed earlier is already on develop and was never built.
+          # Returns 0 (touches), 1 (does not) or 2 (could not tell: yq or python3 failed).
           touches() {
             [ "$RESULT" = present ] || [ "$PREV_FAILED" = true ] && return 0
-            yq -r '.on.push.paths // [] | .[]' ".github/workflows/$1" > "$RUNNER_TEMP/paths.txt"
+            yq -r '.on.push.paths // [] | .[]' ".github/workflows/$1" > "$RUNNER_TEMP/paths.txt" || return 2
             [ -s "$RUNNER_TEMP/paths.txt" ] || return 0
             # -I: the working tree is the merged pull request; without it, a
             # script read from stdin imports from the current directory first,
@@ -402,6 +415,9 @@ jobs:
               return keep
           sys.exit(0 if any(hit(l.strip()) for l in open(sys.argv[2]) if l.strip()) else 1)
           PY
+            local rc=$?
+            [ "$rc" -le 1 ] && return "$rc"
+            return 2
           }
           # contains <sha>: whether <sha> is $SHA or a develop commit on top of it.
           contains() {
@@ -459,10 +475,12 @@ jobs:
               next=$(echo "${line#*>}" | xargs); mode=follow; line=${line%%>*}
             fi
             read -r wf args <<< "$line"
-            if ! touches "$wf"; then
+            touches "$wf"; t=$?
+            if [ "$t" = 1 ]; then
               echo "| \`$wf\` | skipped: the merge touches none of its paths | ➖ |" >> "$RUNNER_TEMP/rows.md"
               continue
             fi
+            if [ "$t" != 0 ]; then row "$wf" "could not read its path filters (yq or python3 failed)" "❌ failed"; continue; fi
             last=$(gh run list --workflow "$wf" --branch develop --limit 1 --json databaseId --jq '.[0].databaseId // 0')
             # shellcheck disable=SC2086  # args are gh flags, split on purpose
             if ! gh workflow run "$wf" --ref develop $args; then row "$wf" "dispatch failed" "❌ failed"; continue; fi
